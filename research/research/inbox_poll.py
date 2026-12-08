@@ -125,6 +125,70 @@ def post(messages):
     return True
 
 
+SENT_NAMES = ("Sent", "INBOX.Sent", "Sent Items", "Sent Messages", "Verzonden", "INBOX.Verzonden")
+
+
+def sent_folder(m):
+    """The mailbox's Sent folder: the one flagged \\Sent, else a usual name. None if there is none."""
+    typ, rows = m.list()
+    names = []
+    for r in rows or []:
+        line = r.decode("utf-8", "replace") if isinstance(r, bytes) else str(r)
+        mm = re.match(r'\((?P<flags>[^)]*)\) "?[^"\s]*"? (?P<name>.+)$', line)
+        if not mm:
+            continue
+        name = mm.group("name").strip().strip('"')
+        if "\\sent" in mm.group("flags").lower():
+            return name
+        names.append(name)
+    return next((n for n in SENT_NAMES if n in names), None)
+
+
+def recipients(raw_headers: bytes, own: str) -> list:
+    """To + Cc addresses of a sent message, without our own address."""
+    msg = email.message_from_bytes(raw_headers, policy=email.policy.compat32)
+    pairs = email.utils.getaddresses([str(msg.get("To") or ""), str(msg.get("Cc") or "")])
+    out = []
+    for _, a in pairs:
+        a = a.strip().lower()
+        if a and "@" in a and a != own.lower() and a not in out:
+            out.append(a)
+    return out
+
+
+def scan_sent(m, c, st, dry=False):
+    """Mail in the Sent folder was written by hand (n8n sends over SMTP, which keeps no copy there). Every recipient
+    that got a cold email: follow-ups stop (bp_manual_reply, Louai 8 Dec 2026). Talks to the database directly, so a
+    Cloudflare block of the n8n webhook does not stop it. Returns the new state keys."""
+    folder = sent_folder(m)
+    if not folder:
+        return {}
+    typ, _ = m.select('"%s"' % folder, readonly=True)
+    if typ != "OK":
+        return {}
+    validity = int((m.response("UIDVALIDITY")[1] or [b"0"])[0])
+    last = int(st.get("sent_uid", 0)) if int(st.get("sent_validity", 0)) == validity else 0
+    typ, data = m.uid("search", None, f"UID {last + 1}:*")
+    uids = sorted(int(u) for u in (data[0] or b"").split() if int(u) > last)[:200]
+    own, matched = os.environ.get("IMAP_USER", ""), 0
+    for uid in uids:
+        typ, d = m.uid("fetch", str(uid), "(BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE)])")
+        raw = next((x[1] for x in d if isinstance(x, tuple)), None)
+        if not raw:
+            continue
+        subj = str(email.message_from_bytes(raw, policy=email.policy.default).get("Subject") or "")[:200]
+        for a in recipients(raw, own):
+            if dry:
+                continue
+            r = c.execute("select bp_manual_reply(%s, %s, %s) r",
+                          (config.TENANT, a, json.dumps({"subject": subj, "sent_uid": uid}))).fetchone()["r"]
+            matched += 1 if r.get("matched") else 0
+    if not dry:
+        c.commit()
+    print(f"sent folder: {len(uids)} new message(s), {matched} to known shops{' (dry run)' if dry else ''}")
+    return {"sent_validity": validity, "sent_uid": uids[-1]} if uids else {}
+
+
 def run(dry=False):
     m = imaplib.IMAP4_SSL(os.environ.get("IMAP_HOST", "imap.transip.email"), 993, timeout=60)
     m.login(_env("IMAP_USER"), _env("IMAP_PASSWORD"))
@@ -134,6 +198,16 @@ def run(dry=False):
     validity = int((m.response("UIDVALIDITY")[1] or [b"0"])[0])
     with db.conn() as c:
         st = load_state(c)
+        try:
+            sent_st = scan_sent(m, c, st, dry)
+        except Exception as e:                       # never let the Sent check block the inbox
+            print("::warning::sent folder check failed:", type(e).__name__)
+            c.rollback()
+            sent_st = {}
+        if sent_st and not dry:
+            st = {**st, **sent_st}
+            save_state(c, st)
+        m.select("INBOX", readonly=True)
         last = int(st.get("last_uid", 0)) if int(st.get("uidvalidity", 0)) == validity else 0
         typ, data = m.uid("search", None, f"UID {last + 1}:*")
         uids = sorted(int(u) for u in (data[0] or b"").split() if int(u) > last)[:MAX_PER_RUN]
@@ -147,7 +221,7 @@ def run(dry=False):
             m.logout()
             return
         if uids and not dry:
-            save_state(c, {"uidvalidity": validity, "last_uid": uids[-1]})
+            save_state(c, {**st, "uidvalidity": validity, "last_uid": uids[-1]})
     m.logout()
     print(f"inbox: {len(uids)} new message(s){' (dry run, nothing posted)' if dry else ''}")
 
