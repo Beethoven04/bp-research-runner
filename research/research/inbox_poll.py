@@ -15,6 +15,7 @@ Logs print counts only (the runner repo is public).
 """
 import argparse
 import email
+import html as html_lib
 import email.policy
 import email.utils
 import imaplib
@@ -64,8 +65,20 @@ def _body(msg):
         else:
             text += payload + "\n"
     if not text and html:
-        text = re.sub(r"<[^>]+>", " ", html)
+        text = html_text(html)
     return text[:MAX_TEXT], html[:MAX_TEXT]
+
+
+def html_text(html: str) -> str:
+    """HTML-only mail as plain text that keeps its lines (8 Dec 2026: Apple Mail replies came out as one line with
+    &lt; in it, so the quoted part could not be cut). Quoted parts (<blockquote>) get "> " like a text reply."""
+    h = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", html)
+    h = re.sub(r"(?is)<blockquote\b.*?</blockquote>", lambda m: "\n" + "\n".join(
+        "> " + l for l in html_text(m.group(0)[m.group(0).find(">") + 1:-len("</blockquote>")]).split("\n")) + "\n", h)
+    h = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h\d)>", "\n", h)
+    h = html_lib.unescape(re.sub(r"<[^>]+>", " ", h)).replace("\ufeff", "")
+    lines = [re.sub(r"[ \t\xa0]+", " ", l).strip() for l in h.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def parse(raw: bytes) -> dict:
